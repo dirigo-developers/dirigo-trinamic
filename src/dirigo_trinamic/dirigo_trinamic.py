@@ -5,6 +5,7 @@ from functools import cached_property
 import serial
 from dirigo import units
 from dirigo.hw_interfaces.scanner import ObjectiveZScanner
+from dirigo.hw_interfaces.stage import StageInfo
 
 from dirigo_trinamic.enumerations import *
 
@@ -25,7 +26,7 @@ class TrinamicController:
         self._com_port = com_port
 
         if not isinstance(baud_rate, BaudRates):
-            raise ValueError("Baud rate must be set with one of the available BaudRate enumerations.")
+            raise TypeError("Baud rate must be set with one of the available BaudRate enumerations.")
         self._baud_rate = baud_rate
 
         self._lock = threading.Lock()
@@ -80,7 +81,7 @@ class TrinamicController:
                     f"calculated checksum: {checksum}"
                 )
 
-            if not response[2] == StatusCodes.SUCCESSFULLY_EXECUTED:
+            if response[2] != StatusCodes.SUCCESSFULLY_EXECUTED:
                 status = StatusCodes(response[2]).name
                 raise ConnectionError(f"Command unsuccessful: {status}")
             
@@ -107,6 +108,42 @@ class TrinamicObjectiveZScanner(ObjectiveZScanner):
         self._step_angle = units.Angle(step_angle)
         self._travel_per_rev = units.Position(travel_per_rev)
 
+    # --- Device-space abstract methods (plugins must implement) -----------------------
+    def _get_device_position(self) -> units.Position:
+        value = self._controller.send_receive(self._position_cmd)
+        return value * self._distance_per_microstep
+    
+    def _get_device_position_limits(self) -> units.PositionRange:
+        raise NotImplementedError("Position limits currently unsupported")
+    
+    def _move_to_device(self, position: units.Position, blocking: bool) -> None:
+        cmd = self._controller.make_command(
+            instruction=MotionCommands.MOVE_TO_POSITION, 
+            type=MoveTypes.ABSOLUTE, 
+            operand=round(position / self._distance_per_microstep)
+        )
+        self._controller.send_receive(cmd)
+    
+    def _move_velocity_device(self, velocity: units.Velocity) -> None:
+        instruction = MotionCommands.ROTATE_RIGHT if velocity > 0 \
+            else MotionCommands.ROTATE_LEFT
+        
+        velocity_microsteps = abs(float(velocity)) / self._distance_per_microstep
+        velocity_trinamic = round(velocity_microsteps / self._velocity_factor)
+
+        if not (0 < velocity_trinamic <= self.MAX_TMC_VELOCITY):
+            raise ValueError(
+                f"Attempted to set stepper velocity outside of "
+                f"allowable range (0-{self.MAX_TMC_VELOCITY}). Got: {velocity_trinamic}"
+            )
+        
+        cmd = self._controller.make_command(
+            instruction=instruction, 
+            operand=velocity_trinamic
+        )
+        self._controller.send_receive(cmd)
+
+    # --- Helpers ----------------------------------------------------------------------
     @property
     def _microstep_resolution(self) -> int:
         """Returns the number of microsteps per full step."""
@@ -127,12 +164,6 @@ class TrinamicObjectiveZScanner(ObjectiveZScanner):
         travel_per_step = self._travel_per_rev * normalized_step_angle
         
         return travel_per_step / self._microstep_resolution
-
-    @property
-    def position(self):
-        """The current (actual) position."""
-        value = self._controller.send_receive(self._position_cmd)
-        return value * self._distance_per_microstep
     
     @cached_property
     def _position_cmd(self) -> bytearray:
@@ -163,7 +194,7 @@ class TrinamicObjectiveZScanner(ObjectiveZScanner):
     def max_velocity(self, velocity: units.Velocity):
         """Sets the maximum velocity."""
         if not isinstance(velocity, units.Velocity):
-            raise ValueError("`max_velocity` must be set with a Velocity object.")
+            raise TypeError("`max_velocity` must be set with a Velocity object.")
         velo_microsteps = float(velocity) / float(self._distance_per_microstep)
         velo_trinamic = round(velo_microsteps / self._velocity_factor)
         if not (0 < velo_trinamic <= self.MAX_TMC_VELOCITY):
@@ -211,7 +242,7 @@ class TrinamicObjectiveZScanner(ObjectiveZScanner):
     @acceleration.setter
     def acceleration(self, value: units.Acceleration):
         if not isinstance(value, units.Acceleration):
-            raise ValueError("`acceleration` must be set with an Acceleration object.")
+            raise TypeError("`acceleration` must be set with an Acceleration object.")
         accel_microsteps = float(value) / float(self._distance_per_microstep)
         accel_trinamic = round(accel_microsteps / self._acceleration_factor)
         if not (0 < accel_trinamic <= self.MAX_TMC_ACCELERATION):
@@ -244,14 +275,9 @@ class TrinamicObjectiveZScanner(ObjectiveZScanner):
         return (16e6)**2 / 2**(ramp_divisor + pulse_divisor + 29)
     
     @property
-    def device_info(self) -> None:
+    def device_info(self) -> StageInfo:
         """Returns an object describing permanent properties of the stage."""
-        pass
-
-    @property
-    def position_limits(self) -> units.RangeWithUnits:
-        """Returns an object describing the stage movement limits."""
-        raise NotImplementedError
+        return StageInfo(manufacturer="Trinamic", model="TMCM-140")
 
     @property
     def moving(self) -> bool:   
@@ -263,49 +289,12 @@ class TrinamicObjectiveZScanner(ObjectiveZScanner):
         actual_speed = self._controller.send_receive(cmd)
         return bool(actual_speed)
 
-    def move_to(self, position: units.Position, blocking: bool = False) -> None:
-        """
-        Initiate move to specified spatial position.
-
-        Choose whether to return immediately (blocking=False, default) or to
-        wait until finished moving (blocking=True).
-        """
-        cmd = self._controller.make_command(
-            instruction=MotionCommands.MOVE_TO_POSITION, 
-            type=MoveTypes.ABSOLUTE, 
-            operand=round(position / self._distance_per_microstep)
-        )
-        self._controller.send_receive(cmd)
-
     def move_relative(self, move_distance: units.Position) -> None:
         """Moves a distance relative the current position."""
         cmd = self._controller.make_command(
             instruction=MotionCommands.MOVE_TO_POSITION, 
             type=MoveTypes.RELATIVE, 
             operand=round(move_distance / self._distance_per_microstep)
-        )
-        self._controller.send_receive(cmd)
-    
-    def move_velocity(self, velocity: units.Velocity) -> None:
-        """"
-        Initiate movement at velocity until stopped.
-        """
-        if not isinstance(velocity, units.Velocity):
-            raise ValueError("`move_velocity()` argument must of be type Velocity.")
-        
-        instruction = MotionCommands.ROTATE_RIGHT if velocity > 0 \
-            else MotionCommands.ROTATE_LEFT
-        
-        velocity_microsteps = abs(float(velocity)) / self._distance_per_microstep
-        velocity_trinamic = round(velocity_microsteps / self._velocity_factor)
-
-        if not (0 < velocity_trinamic <= self.MAX_TMC_VELOCITY):
-            raise ValueError(f"Attempted to set stepper velocity outside of "
-                             f"allowable range (0-{self.MAX_TMC_VELOCITY}). Got: {velocity_trinamic}")
-        
-        cmd = self._controller.make_command(
-            instruction=instruction, 
-            operand=velocity_trinamic
         )
         self._controller.send_receive(cmd)
 
@@ -330,5 +319,3 @@ class TrinamicObjectiveZScanner(ObjectiveZScanner):
         """Return whether the stage has been home."""
         return False # not currently possible
         
-
-

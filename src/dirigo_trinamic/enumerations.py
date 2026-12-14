@@ -1,7 +1,5 @@
 from enum import IntEnum
 
-
-
 """
 Reference:
 https://www.mctechnology.nl/wp-content/uploads/2018/03/TMCL_reference_2015.pdf
