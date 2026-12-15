@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=77.0.03"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -15,6 +15,7 @@ dependencies = [
     "dirigo>=0.3.21",
     "pyserial" 
 ]
+urls = {"Homepage" = "https://github.com/dirigo-developers/dirigo-trinamic"}
 
 [project.entry-points."dirigo_scanners"]
 trinamic_objective_actuator = "dirigo_trinamic:TrinamicObjectiveZScanner"
